@@ -168,6 +168,83 @@ Configurations:                              Default         Current         Nex
 			}
 		})
 
+		Context("when the full query lists several array parameters", func() {
+			fullQuery := `
+Configurations:                              Default         Current         Next Boot
+         HOST_CHAINING_DESCRIPTORS           Array[0..1]     Array[0..1]     Array[0..1]
+         NUM_OF_VFS                          0               8               8
+*        ESWITCH_HAIRPIN_DESCRIPTORS         Array[0..1]     Array[0..1]     Array[0..1]
+`
+			arrayQuery := `
+Configurations:                              Default         Current         Next Boot
+         HOST_CHAINING_DESCRIPTORS[0]        1               1               1
+         HOST_CHAINING_DESCRIPTORS[1]        2               2               2
+         ESWITCH_HAIRPIN_DESCRIPTORS[0]      3               3               3
+*        ESWITCH_HAIRPIN_DESCRIPTORS[1]      4               4               5
+`
+			wantArgs := [][]string{
+				{"-d", pciAddress, "-e", "query"},
+				{"-d", pciAddress, "-e", "query", "HOST_CHAINING_DESCRIPTORS[0..1]", "ESWITCH_HAIRPIN_DESCRIPTORS[0..1]"},
+			}
+
+			output := func(s string) execTesting.FakeAction {
+				return func() ([]byte, []byte, error) { return []byte(s), nil, nil }
+			}
+			// fakeMlxconfig runs one result per mlxconfig command and checks each command's arguments
+			fakeMlxconfig := func(results ...execTesting.FakeAction) *execTesting.FakeExec {
+				fake := &execTesting.FakeExec{}
+				for i, result := range results {
+					cmd := &execTesting.FakeCmd{OutputScript: []execTesting.FakeAction{result}}
+					fake.CommandScript = append(fake.CommandScript, func(name string, args ...string) exec.Cmd {
+						Expect(name).To(Equal("mlxconfig"))
+						Expect(args).To(Equal(wantArgs[i]))
+						return cmd
+					})
+				}
+				return fake
+			}
+
+			It("should expand all of them with one command", func() {
+				fakeExec = fakeMlxconfig(output(fullQuery), output(arrayQuery))
+				h.execInterface = fakeExec
+
+				query, err := h.QueryNvConfig(context.TODO(), nvconfigPort(pciAddress), nil)
+				Expect(err).ToNot(HaveOccurred())
+				Expect(fakeExec.CommandCalls).To(Equal(2))
+				Expect(query.DefaultConfig).To(Equal(map[string][]string{
+					"NUM_OF_VFS":                     {"0"},
+					"HOST_CHAINING_DESCRIPTORS[0]":   {"1"},
+					"HOST_CHAINING_DESCRIPTORS[1]":   {"2"},
+					"ESWITCH_HAIRPIN_DESCRIPTORS[0]": {"3"},
+					"ESWITCH_HAIRPIN_DESCRIPTORS[1]": {"4"},
+				}))
+				Expect(query.CurrentConfig).To(Equal(map[string][]string{
+					"NUM_OF_VFS":                     {"8"},
+					"HOST_CHAINING_DESCRIPTORS[0]":   {"1"},
+					"HOST_CHAINING_DESCRIPTORS[1]":   {"2"},
+					"ESWITCH_HAIRPIN_DESCRIPTORS[0]": {"3"},
+					"ESWITCH_HAIRPIN_DESCRIPTORS[1]": {"4"},
+				}))
+				Expect(query.NextBootConfig).To(Equal(map[string][]string{
+					"NUM_OF_VFS":                     {"8"},
+					"HOST_CHAINING_DESCRIPTORS[0]":   {"1"},
+					"HOST_CHAINING_DESCRIPTORS[1]":   {"2"},
+					"ESWITCH_HAIRPIN_DESCRIPTORS[0]": {"3"},
+					"ESWITCH_HAIRPIN_DESCRIPTORS[1]": {"5"},
+				}))
+			})
+
+			It("should return the error when expanding them fails", func() {
+				errArrayQuery := errors.New("mlxconfig failed")
+				fakeExec = fakeMlxconfig(output(fullQuery), func() ([]byte, []byte, error) { return nil, nil, errArrayQuery })
+				h.execInterface = fakeExec
+
+				_, err := h.QueryNvConfig(context.TODO(), nvconfigPort(pciAddress), nil)
+				Expect(err).To(MatchError(errArrayQuery))
+				Expect(fakeExec.CommandCalls).To(Equal(2))
+			})
+		})
+
 		It("should handle missing configurations section gracefully", func() {
 			cmd1 := &execTesting.FakeCmd{}
 			cmd1.OutputScript = append(cmd1.OutputScript,

@@ -101,24 +101,20 @@ func (h *nvConfigUtils) resolveDevice(port v1alpha1.NicDevicePortSpec) (string, 
 }
 
 // queryMLXConfig runs a query on mlxconfig to parse out default, current and nextboot configurations
-// might run recursively to expand array parameters' values
-func (h *nvConfigUtils) queryMLXConfig(ctx context.Context, query types.NvConfigQuery, targetDevice string, additionalParameter string) error {
-	log.Log.Info(fmt.Sprintf("mlxconfig -d %s query %s", targetDevice, additionalParameter)) // TODO change verbosity
+// runs one more query to expand the values of all array parameters found by the first one
+func (h *nvConfigUtils) queryMLXConfig(ctx context.Context, query types.NvConfigQuery, targetDevice string, parameters ...string) error {
+	log.Log.Info(fmt.Sprintf("mlxconfig -d %s query %s", targetDevice, strings.Join(parameters, " "))) // TODO change verbosity
 	valueInBracketsRegex := regexp.MustCompile(`^(.*?)\(([^)]*)\)$`)
 	spaceRe := regexp.MustCompile(`\s{2,}`)
 
-	var cmd execUtils.Cmd
-	if additionalParameter == "" {
-		cmd = h.execInterface.CommandContext(ctx, "mlxconfig", "-d", targetDevice, "-e", "query")
-	} else {
-		cmd = h.execInterface.CommandContext(ctx, "mlxconfig", "-d", targetDevice, "-e", "query", additionalParameter)
-	}
-	output, err := utils.RunCommand(cmd)
+	args := append([]string{"-d", targetDevice, "-e", "query"}, parameters...)
+	output, err := utils.RunCommand(h.execInterface.CommandContext(ctx, "mlxconfig", args...))
 	if err != nil {
 		log.Log.Error(err, "queryMLXConfig(): Failed to run mlxconfig", "output", string(output))
 		return err
 	}
 
+	var arrayParameters []string
 	inConfigSection := false
 	scanner := bufio.NewScanner(strings.NewReader(string(output)))
 	for scanner.Scan() {
@@ -168,10 +164,7 @@ func (h *nvConfigUtils) queryMLXConfig(ctx context.Context, query types.NvConfig
 
 			// If the parameter value is an array, we want to extract values for all indices
 			if strings.HasPrefix(defaultVal, arrayPrefix) {
-				err = h.queryMLXConfig(ctx, query, targetDevice, paramName+strings.TrimPrefix(defaultVal, arrayPrefix))
-				if err != nil {
-					return err
-				}
+				arrayParameters = append(arrayParameters, paramName+strings.TrimPrefix(defaultVal, arrayPrefix))
 				continue
 			}
 
@@ -180,6 +173,11 @@ func (h *nvConfigUtils) queryMLXConfig(ctx context.Context, query types.NvConfig
 			query.NextBootConfig[paramName] = parseMLXConfigValue(nextBootVal, valueInBracketsRegex)
 
 		}
+	}
+
+	// Every mlxconfig process opens the device again, so expand all arrays with one command.
+	if len(arrayParameters) > 0 {
+		return h.queryMLXConfig(ctx, query, targetDevice, arrayParameters...)
 	}
 
 	return nil
@@ -196,7 +194,7 @@ func (h *nvConfigUtils) QueryNvConfig(ctx context.Context, port v1alpha1.NicDevi
 	query := types.NewNvConfigQuery()
 
 	if len(parameters) == 0 {
-		err := h.queryMLXConfig(ctx, query, targetDevice, "")
+		err := h.queryMLXConfig(ctx, query, targetDevice)
 		if err != nil {
 			log.Log.Error(err, "Failed to parse mlxconfig query output", "device", targetDevice)
 			return query, err
